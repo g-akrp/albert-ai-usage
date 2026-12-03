@@ -1,0 +1,9 @@
+schema: spec-driven
+
+context: |
+  AI Usage is a native macOS menu bar app with a separate Windows implementation.
+  The macOS baseline starts at release v1.18.0 (fc0ad870f5841a56316f1269aee399c16a26931c).
+  Canonical macOS capabilities use macos-* identifiers. Windows behavior is not
+  inferred from macOS and will receive its own windows-* capabilities later.
+  Specify observable behavior backed by the relevant platform source and tests.
+  Use synthetic data in scenarios; never include live account data or secrets.

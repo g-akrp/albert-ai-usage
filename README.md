@@ -160,3 +160,13 @@ build/make-panel
 ```
 
 The app icon is drawn by `scripts/make-icon.swift`; edit it and run `swift scripts/make-icon.swift`. Maintainers: releases are made with `scripts/release.sh`, see [docs/specs/release](docs/specs/release/release.md).
+
+## OpenSpec
+
+The canonical macOS baseline starts with [v1.18.0](https://github.com/g-akrp/albert-ai-usage/releases/tag/v1.18.0) in [openspec/specs](openspec/specs). Earlier releases are not backfilled. Existing notes under `docs/specs/` are reference material. Windows is developed separately; future Windows specs should use `windows-*` capability names. Do not extend macOS requirements to Windows by default.
+
+For behavior changes, start an OpenSpec change under `openspec/changes/`, update the affected platform spec with the implementation, and archive the change once verified. With the [OpenSpec CLI](https://github.com/Fission-AI/OpenSpec) installed, run:
+
+```sh
+openspec validate --specs --strict
+```
