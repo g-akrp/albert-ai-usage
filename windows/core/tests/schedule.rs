@@ -42,6 +42,30 @@ fn successful_early_refresh_consumes_the_reset_deadline() {
 }
 
 #[test]
+fn antigravity_interval_survives_global_changes() {
+    let mut s = Schedule::default();
+    s.set_interval(300);
+    assert!(s.reserve("antigravity", 0));
+    s.finish("antigravity", 1, 600, true);
+    assert_eq!(s.next_deadline(["antigravity"]), Some(600));
+
+    s.set_interval(10);
+    assert_eq!(s.next_deadline(["antigravity"]), Some(600));
+}
+
+#[test]
+fn custom_interval_still_follows_global_changes() {
+    let mut s = Schedule::default();
+    s.set_interval(300);
+    assert!(s.reserve("custom", 0));
+    s.finish("custom", 1, 900, true);
+    assert_eq!(s.next_deadline(["custom"]), Some(300));
+
+    s.set_interval(10);
+    assert_eq!(s.next_deadline(["custom"]), Some(10));
+}
+
+#[test]
 fn backoff_duplicate_suppression_and_two_worker_limit() {
     let mut s = Schedule::default();
     assert!(s.reserve("claude", 0));

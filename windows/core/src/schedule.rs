@@ -3,6 +3,7 @@ use std::collections::HashMap;
 struct Entry {
     started: Option<i64>,
     interval: u64,
+    fixed_interval: Option<u64>,
     resets: Vec<i64>,
     consumed_through: Option<i64>,
     running: bool,
@@ -17,7 +18,8 @@ impl Entry {
         if self.failures > 0 {
             return started.saturating_add((60 * (1i64 << (self.failures - 1))).min(1800));
         }
-        let interval = i64::try_from(interval.unwrap_or(self.interval)).unwrap_or(i64::MAX);
+        let interval = i64::try_from(self.fixed_interval.or(interval).unwrap_or(self.interval))
+            .unwrap_or(i64::MAX);
         let scheduled = started.saturating_add(interval);
         let after = self.consumed_through.unwrap_or(started);
         self.resets
@@ -36,6 +38,8 @@ pub struct Schedule {
 impl Schedule {
     pub const INTERVALS: [u64; 4] = [10, 30, 60, 300];
     pub const STANDARD_INTERVAL: u64 = 300;
+    const ANTIGRAVITY_ID: &str = "antigravity";
+    const ANTIGRAVITY_INTERVAL: u64 = 600;
 
     pub fn tick_seconds(interval: u64) -> u64 {
         if interval <= 30 {
@@ -90,6 +94,8 @@ impl Schedule {
         let e = self.entries.entry(id.into()).or_default();
         e.running = false;
         e.interval = interval;
+        e.fixed_interval = (id == Self::ANTIGRAVITY_ID && interval == Self::ANTIGRAVITY_INTERVAL)
+            .then_some(interval);
         if ok {
             e.failures = 0;
         } else {
