@@ -66,21 +66,11 @@ fn glyph(c: char) -> [u8; 5] {
 
 /// Top-down BGRA pixels for a Windows 32-bit DIB.
 pub fn render(label: &str, value: &str, brand: [u8; 3], tone: [u8; 3], size: usize) -> Vec<u8> {
-    let width = label
-        .chars()
-        .count()
-        .max(value.chars().count())
-        .saturating_mul(4)
-        .saturating_sub(1)
-        .max(1);
-    let base = width.max(11) + 2;
-    let grid = render_grid(label, value, brand, tone, base);
+    let grid = render_grid(label, value, brand, tone);
     let mut pixels = vec![0; size * size * 4];
-    let left = (base - width) / 2;
-    let top = (base - 11) / 2;
     for y in 0..size {
         for x in 0..size {
-            let source = ((top + y * 11 / size) * base + left + x * width / size) * 4;
+            let source = ((y * 16 / size) * 16 + x * 16 / size) * 4;
             let destination = (y * size + x) * 4;
             pixels[destination..destination + 4].copy_from_slice(&grid[source..source + 4]);
         }
@@ -88,40 +78,63 @@ pub fn render(label: &str, value: &str, brand: [u8; 3], tone: [u8; 3], size: usi
     pixels
 }
 
-fn render_grid(label: &str, value: &str, brand: [u8; 3], tone: [u8; 3], size: usize) -> Vec<u8> {
-    let mut pixels = vec![0; size * size * 4];
-    if size < 3 {
-        return pixels;
+fn bold_glyph(c: char, width: usize) -> [u8; 7] {
+    match (c.to_ascii_uppercase(), width) {
+        ('C', 5) => [31, 31, 24, 24, 24, 31, 31],
+        ('D', 4) => [14, 15, 13, 13, 13, 15, 14],
+        ('D', 5) => [30, 31, 27, 27, 27, 31, 30],
+        ('X', 5) => [17, 17, 31, 14, 31, 17, 17],
+        ('L', 4) => [12, 12, 12, 12, 12, 15, 15],
+        ('4', 5) => [27, 27, 27, 31, 31, 3, 3],
+        ('7', 4) => [15, 15, 3, 3, 3, 3, 3],
+        ('7', 5) => [31, 31, 3, 3, 3, 3, 3],
+        ('%', 5) => [25, 25, 3, 14, 24, 19, 19],
+        _ => {
+            let source = glyph(c);
+            [0, 0, 1, 2, 3, 4, 4].map(|y| {
+                (0..width).fold(0, |row, x| {
+                    (row << 1) | ((source[y] >> (2 - x * 3 / width)) & 1)
+                })
+            })
+        }
     }
-    let width = label
-        .chars()
-        .count()
-        .max(value.chars().count())
-        .saturating_mul(4)
-        .saturating_sub(1);
-    let scale = ((size - 2) / width.max(1)).min((size - 2) / 11).max(1);
-    let top = (size.saturating_sub(11 * scale)) / 2;
-    for (text, y, color) in [(label, top, brand), (value, top + 6 * scale, tone)] {
-        let count = text.chars().count();
-        if count == 0 {
+}
+
+fn render_grid(label: &str, value: &str, brand: [u8; 3], tone: [u8; 3]) -> Vec<u8> {
+    let mut pixels = vec![0; 16 * 16 * 4];
+    let mut paint = |x: usize, y: usize, color: [u8; 3]| {
+        let i = (y * 16 + x) * 4;
+        pixels[i..i + 4].copy_from_slice(&[color[2], color[1], color[0], 255]);
+    };
+    for (text, top, height, color) in [(label, 0, 8, brand), (value, 9, 7, tone)] {
+        if top == 9 && matches!(text, "100%" | "FULL") {
+            // The approved FULL artwork is one band, not four compressed slots.
+            let rows: [u16; 7] = [0xed66, 0xed66, 0xcd66, 0xed66, 0xed66, 0xcf77, 0xcf77];
+            for (y, row) in rows.iter().enumerate() {
+                for x in 0..16 {
+                    if row & (1 << (15 - x)) != 0 {
+                        paint(x, top + y, color);
+                    }
+                }
+            }
             continue;
         }
-        let x = (size.saturating_sub((count * 4 - 1) * scale)) / 2;
-        for (n, c) in text.chars().enumerate() {
-            for (j, row) in glyph(c).iter().enumerate() {
-                for k in 0..3 {
-                    if row & (1 << (2 - k)) != 0 {
-                        for dy in 0..scale {
-                            for dx in 0..scale {
-                                let xx = x + (n * 4 + k) * scale + dx;
-                                let yy = y + j * scale + dy;
-                                if xx < size && yy < size {
-                                    let i = (yy * size + xx) * 4;
-                                    pixels[i..i + 4]
-                                        .copy_from_slice(&[color[2], color[1], color[0], 255]);
-                                }
-                            }
-                        }
+        // Three equal logical slots, rasterized with 5/4/5 ink and one-pixel gutters.
+        let count = text.chars().count().min(3);
+        let first = if top == 9 { 3 - count } else { 0 };
+        for (n, c) in text.chars().take(3).enumerate() {
+            let slot = first + n;
+            let width = [5, 4, 5][slot];
+            let rows = bold_glyph(c, width);
+            for y in 0..height {
+                let row = rows[if height == 8 {
+                    [0, 1, 2, 3, 3, 4, 5, 6][y]
+                } else {
+                    y
+                }];
+                for x in 0..width {
+                    if row & (1 << (width - 1 - x)) != 0 {
+                        paint([0, 6, 11][slot] + x, top + y, color);
                     }
                 }
             }

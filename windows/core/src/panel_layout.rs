@@ -10,7 +10,7 @@ pub const HIDDEN_SECTION: &str = "hidden";
 pub const INTERVAL_SECTION: &str = "interval";
 
 /// Live provider state the panel reflects, keyed by provider (config) id.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     /// Providers whose run is in progress.
     pub busy: HashSet<String>,
@@ -28,7 +28,7 @@ pub struct Status {
     pub hidden_names: Vec<(String, String)>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -43,14 +43,33 @@ impl Rect {
 pub fn position(anchor: Rect, work: Rect, width: f32, height: f32) -> Rect {
     let w = width.min(work.w).max(1.0);
     let h = height.min(work.h).max(1.0);
-    let x = (anchor.x + anchor.w - w).clamp(work.x, work.x + work.w - w);
-    let preferred = if anchor.y >= work.y + work.h * 0.5 {
+    let right = anchor.x + anchor.w / 2.0 >= work.x + work.w / 2.0;
+    let bottom = anchor.y + anchor.h / 2.0 >= work.y + work.h / 2.0;
+    let side = anchor.x + anchor.w <= work.x || anchor.x >= work.x + work.w;
+    let x = if side {
+        if right {
+            anchor.x - w - 8.0
+        } else {
+            anchor.x + anchor.w + 8.0
+        }
+    } else if right {
+        anchor.x + anchor.w - w
+    } else {
+        anchor.x
+    };
+    let preferred = if side {
+        if bottom {
+            anchor.y + anchor.h - h
+        } else {
+            anchor.y
+        }
+    } else if bottom {
         anchor.y - h - 8.0
     } else {
         anchor.y + anchor.h + 8.0
     };
     Rect {
-        x,
+        x: x.clamp(work.x, work.x + work.w - w),
         y: preferred.clamp(work.y, work.y + work.h - h),
         w,
         h,

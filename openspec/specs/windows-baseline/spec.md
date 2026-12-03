@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Capture implemented Windows AI Usage v0.2.0 behavior at commit `de89d6e`. This is a traceable baseline, not a roadmap. Shared behavior follows the macOS organization where implemented; tray, flyout, settings, process, and packaging behavior is Windows-native. Evidence is limited to tracked source, tests, provider JSON, docs, and commands run in this worktree. Live provider calls, credentials, and runtime UI behavior are not assumed.
+Capture implemented Windows AI Usage v0.2.0 behavior, including the approved tray raster and panel resize integration based on `67a1242`. This is a traceable baseline, not a roadmap. Tray, flyout, settings, process, and packaging behavior is Windows-native and independent of the macOS capability. Evidence includes source, synthetic tests, and isolated native smoke checks; live provider sessions are not assumed.
 
 ## Requirements
 
@@ -27,6 +27,30 @@ Capture implemented Windows AI Usage v0.2.0 behavior at commit `de89d6e`. This i
 - **WHEN** user changes tray mode or a provider result arrives
 - **THEN** tray content updates using persisted pin, cycle order, or highest visible usage
 
+### Requirement: Approved Windows tray raster
+
+- At 16×16 the icon MUST match the approved tight preview: three equal logical columns across two bands, 5/4/5-pixel ink widths at x=0/6/11, one-pixel interior gutters, no horizontal outer margins for three-character rows, and a transparent separator at y=8.
+
+#### Scenario: Lay out the 16-pixel raster
+
+- **WHEN** a three-character two-band tray icon is rendered at 16×16
+- **THEN** ink columns, gutters, and the y=8 separator follow the approved layout
+
+### Requirement: Tray glyphs, colors, and scaling
+
+- Glyphs MUST preserve bold block forms, distinguish D from O, use a straight 7, and right-align single-digit percentages. A displayed 100% MUST use `FULL` in one lower band spanning x=0..15, y=9..15.
+- Provider and usage colors MUST remain unchanged. Larger icons MUST nearest-neighbor scale the approved raster without interpolation; a DPI size change MUST replace the native icon even when text and colors are unchanged.
+
+#### Scenario: Render approved synthetic usage
+
+- **WHEN** synthetic Codex usage is 7% or 47%, or Claude usage is 100%
+- **THEN** all 256 BGRA pixels match the corresponding approved fixture, including transparency and colors
+
+#### Scenario: Resize an unchanged tray icon
+
+- **WHEN** the requested tray raster changes from 16 to 24 pixels with unchanged content
+- **THEN** the native HICON is rebuilt at 24×24 with exact nearest-neighbor pixels and no blend between different sizes
+
 ### Requirement: Flyout panel
 
 - Clicking the tray icon MUST open a native anchored flyout with one visible card per enabled provider run, including separate Copilot account runs.
@@ -37,6 +61,35 @@ Capture implemented Windows AI Usage v0.2.0 behavior at commit `de89d6e`. This i
 
 - **WHEN** user pins, hides, collapses, retries, or moves a card
 - **THEN** flyout updates in place and retains control focus
+
+### Requirement: Windows panel resize motion
+
+- A visible panel size change MUST ease its physical bounds over 180 ms, preserve the nearest tray corner where the work area permits, and remain within the work area.
+- Interrupted resize MUST start from the last displayed bounds; repeated targets MUST NOT restart motion or reposition an idle window.
+
+#### Scenario: Retarget an expanding panel
+
+- **WHEN** a synthetic panel begins expanding and receives a smaller target before completion
+- **THEN** it shrinks from its last displayed bounds without jumping, overshooting, or extending motion for repeated identical targets
+
+### Requirement: Panel resize snapping
+
+- Initial placement, DPI/work-area changes, and reduced motion MUST snap to target bounds. Enabling reduced motion during animation MUST finish active panel motion immediately.
+
+#### Scenario: Disable motion or change display geometry
+
+- **WHEN** reduced motion is enabled or DPI/work-area geometry changes during resize
+- **THEN** panel bounds snap to the new clamped target and completed motion requires no further animation ticks
+
+### Requirement: Panel focus and resize lifecycle
+
+- Surviving keyboard actions MUST retain focus across relayout. Scrolling MUST keep the focus outline visible during shrink and card reflow; hit testing MUST follow displayed card positions and reject points outside the client viewport.
+- Resize MUST use the existing transient animation timer, stop it when motion and visible activity finish, and resize the Direct2D target with the native client area.
+
+#### Scenario: Keep keyboard focus visible while shrinking
+
+- **WHEN** a surviving focused control would fall below a shrinking viewport or moves with an animated card
+- **THEN** focus remains on that action and scrolling keeps its outline inside the viewport
 
 ### Requirement: Settings and launch at login
 
@@ -161,11 +214,14 @@ Test evidence:
 
 - `windows/core/tests/{config,copilot_adapter,environment,mcp,models,motion,panel_layout,pixels,report,runner,schedule,snapshot,store,time,tray_event,tray_size,unavailable_card,windows_defaults}.rs`.
 - Tests cover provider mapping, Copilot adapter, token filtering, process bounds, schedules, card/panel models, tray rendering, snapshots, MCP, reset formatting, settings defaults, and unavailable usage.
+- `windows/core/tests/{tray_raster,panel_resize,motion}.rs` cover approved pixel fixtures, scaled pixels, resize interruption, anchoring, and reduced motion. Fixture provenance is in `windows/core/tests/fixtures/tray-raster.md`.
+- `windows/app/src/panel_tests.rs` exercises an invisible native window, Direct2D resize, moving hit targets, focus visibility, idle positioning, and timer shutdown with synthetic data and an isolated settings folder.
+- `windows/app/src/platform.rs` tests native HICON dimensions and BGRA readback at 16/20/24/28/32/40/48/64 pixels, unchanged-content DPI updates, and reduced-motion opacity completion. Shell notification registration is mocked.
 
 Implemented: native tray/flyout, settings persistence, launch-at-login control, provider loading/mapping, bounded runs, refresh/backoff, quota/reset/error display, snapshots, `--json`, MCP, portable build/package scripts.
 
 Not present: macOS menu bar/Dock behavior, Homebrew/DMG workflow, cross-platform GUI, helper daemon, live account database, credential handling by AI Usage.
 
-Not runtime-verified: live provider sessions, full keyboard/focus/scroll/theme/DPI/endurance behavior, Explorer restart, ARM64 runtime, memory endurance, portable GUI smoke, MSI build/install/upgrade/uninstall. WiX EULA acceptance remains pending.
+Not runtime-verified: live provider sessions, interactive keyboard/theme behavior, real taskbar DPI transitions, Explorer restart, ARM64 runtime, memory endurance, portable GUI smoke, MSI build/install/upgrade/uninstall. Native smoke does not establish full desktop behavior. WiX EULA acceptance remains pending.
 
-Verification scope: source/tests/docs only; no live provider calls, credentials, account data, other worktrees, CI, release, install, commit, push, merge, or publish actions.
+Verification scope: source/tests/docs, isolated native smoke, and local x64 release build. The sibling panel-animation worktree was read only to import its verified uncommitted Windows diff. No live provider calls, credentials, account data, production install, commit, push, merge, or publication.

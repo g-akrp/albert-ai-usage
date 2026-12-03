@@ -1,5 +1,70 @@
 //! Flyout motion: easing and the animated values the painter reads. Times are milliseconds.
+use crate::panel_layout::Rect;
 use std::collections::HashMap;
+
+pub const RESIZE_MS: f64 = 180.0;
+
+/// Physical window bounds, independent of layout and the paint animation clock.
+#[derive(Debug, Default)]
+pub struct PanelResize {
+    displayed: Option<Rect>,
+    from: Rect,
+    target: Rect,
+    start: f64,
+    moving: bool,
+}
+impl PanelResize {
+    pub fn retarget(&mut self, target: Rect, now: f64, snap: bool) {
+        match self.displayed {
+            Some(from) if !snap => {
+                if self.target != target {
+                    // Use the last submitted frame: a timer sample here would jump ahead on retarget.
+                    self.from = from;
+                    self.target = target;
+                    self.start = now;
+                    self.moving = from != target;
+                }
+            }
+            _ => {
+                self.target = target;
+                self.moving = false;
+            }
+        }
+    }
+    pub fn displayed(&self) -> Option<Rect> {
+        self.displayed
+    }
+    pub fn target(&self) -> Rect {
+        self.target
+    }
+    pub fn active(&self, now: f64) -> bool {
+        self.moving && now < self.start + RESIZE_MS
+    }
+    /// Returns bounds only when changed; idle frames require no native positioning.
+    pub fn frame(&mut self, now: f64) -> Option<Rect> {
+        let next = if self.active(now) {
+            let t = ease_out_cubic((now - self.start) / RESIZE_MS) as f32;
+            let lerp = |a: f32, b: f32| (a + (b - a) * t).round();
+            let x = lerp(self.from.x, self.target.x);
+            let y = lerp(self.from.y, self.target.y);
+            Rect {
+                x,
+                y,
+                w: lerp(self.from.x + self.from.w, self.target.x + self.target.w) - x,
+                h: lerp(self.from.y + self.from.h, self.target.y + self.target.h) - y,
+            }
+        } else {
+            self.moving = false;
+            self.target
+        };
+        if self.displayed == Some(next) {
+            None
+        } else {
+            self.displayed = Some(next);
+            Some(next)
+        }
+    }
+}
 
 pub const OPEN_MS: f64 = 180.0;
 pub const RING_MS: f64 = 300.0;
@@ -53,6 +118,18 @@ impl Motion {
     }
     pub fn set_reduced(&mut self, reduced: bool) {
         self.reduced = reduced;
+        if reduced {
+            self.open = None;
+            self.updated = None;
+            for t in self
+                .rings
+                .values_mut()
+                .chain(self.chevrons.values_mut())
+                .chain(self.cards.values_mut())
+            {
+                t.duration = 0.0;
+            }
+        }
     }
     pub fn open(&mut self, now: f64) {
         self.open = (!self.reduced).then_some(Tween {
@@ -75,7 +152,7 @@ impl Motion {
                 continue;
             };
             let from = self.rings.get(key).map_or(0.0, |t| t.value(now));
-            if (from - to).abs() < 0.05 && self.rings.contains_key(key) {
+            if self.rings.get(key).is_some_and(|t| t.to == to) {
                 continue;
             }
             let duration = if self.reduced { 0.0 } else { RING_MS };
@@ -140,7 +217,7 @@ impl Motion {
                 continue;
             };
             let from = existing.value(now);
-            if (from - *to).abs() < 0.01 && (existing.to - *to).abs() < 0.01 {
+            if existing.to == *to {
                 continue;
             }
             map.insert(

@@ -210,6 +210,20 @@ pub struct Tray {
     displayed: Option<Vec<u8>>,
     fade: Option<TrayFade>,
 }
+
+fn notify_icon(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
+    #[cfg(not(test))]
+    unsafe {
+        Shell_NotifyIconW(message, data).as_bool()
+    }
+    #[cfg(test)]
+    {
+        // Unit smoke tests exercise native HICONs without registering anything with Explorer.
+        let _ = (message, data);
+        true
+    }
+}
+
 impl Tray {
     pub fn new(hwnd: HWND, message: u32) -> Self {
         Self {
@@ -253,11 +267,15 @@ impl Tray {
         };
         let spec_changed = self.last_spec.as_ref() != Some(spec);
         let opacity_changed = (self.last_opacity - opacity).abs() > f32::EPSILON;
-        if !add && !spec_changed && !opacity_changed && self.fade.is_none() {
+        let size = (16.0 * scale).round().clamp(16.0, 64.0) as usize;
+        let size_changed = self
+            .displayed
+            .as_ref()
+            .is_none_or(|p| p.len() != size * size * 4);
+        if !add && !spec_changed && !opacity_changed && !size_changed && self.fade.is_none() {
             return Ok(false);
         }
 
-        let size = (16.0 * scale).round().clamp(16.0, 64.0) as usize;
         let mut target = pixel_icon::render(
             &spec.top,
             &spec.bottom,
@@ -266,9 +284,6 @@ impl Tray {
             size,
         );
         pixel_icon::apply_opacity(&mut target, opacity);
-
-        self.last_spec = Some(spec.clone());
-        self.last_opacity = opacity;
 
         let animate_ms = if !add && !reduced_motion {
             if cycled && spec_changed {
@@ -292,12 +307,16 @@ impl Tray {
                     start: Instant::now(),
                     duration_ms,
                 });
+                self.last_spec = Some(spec.clone());
+                self.last_opacity = opacity;
                 return Ok(true);
             }
         }
 
         self.fade = None;
         self.push_icon(&target, size, &spec.tooltip, add)?;
+        self.last_spec = Some(spec.clone());
+        self.last_opacity = opacity;
         self.displayed = Some(target);
         Ok(false)
     }
@@ -352,6 +371,11 @@ impl Tray {
                 1,
                 Some(mask_data.as_ptr().cast::<c_void>()),
             );
+            if mask.is_invalid() {
+                let error = windows::core::Error::from_thread();
+                let _ = DeleteObject(bitmap.into());
+                return Err(error);
+            }
             let result = CreateIconIndirect(&ICONINFO {
                 fIcon: true.into(),
                 hbmMask: mask,
@@ -372,12 +396,14 @@ impl Tray {
             };
             let tip: Vec<u16> = tip.encode_utf16().take(127).collect();
             data.szTip[..tip.len()].copy_from_slice(&tip);
-            let ok = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &data).as_bool();
-            if !ok && !add {
-                let _ = Shell_NotifyIconW(NIM_ADD, &data);
+            let ok = notify_icon(if add { NIM_ADD } else { NIM_MODIFY }, &data);
+            if !ok && (add || !notify_icon(NIM_ADD, &data)) {
+                let error = windows::core::Error::from_thread();
+                let _ = DestroyIcon(icon);
+                return Err(error);
             }
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
+            let _ = notify_icon(NIM_SETVERSION, &data);
             if let Some(old) = self.icon.replace(icon) {
                 let _ = DestroyIcon(old);
             }
@@ -419,10 +445,108 @@ impl Drop for Tray {
                 uID: 1,
                 ..Default::default()
             };
-            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            let _ = notify_icon(NIM_DELETE, &data);
             if let Some(icon) = self.icon.take() {
                 let _ = DestroyIcon(icon);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_tray_dib_matches_raster_and_same_content_resizes() {
+        let spec = IconSpec {
+            top: "CDX".into(),
+            bottom: "7%".into(),
+            top_color: [16, 163, 127],
+            bottom_color: [52, 199, 89],
+            tooltip: "Synthetic usage".into(),
+        };
+        let mut tray = Tray::new(HWND::default(), 0);
+        for size in [16, 20, 24, 28, 32, 40, 48, 64, 16] {
+            assert!(!tray
+                .update_spec(&spec, size as f32 / 16.0, false, false, false, true)
+                .unwrap());
+            let expected = pixel_icon::render(
+                &spec.top,
+                &spec.bottom,
+                spec.top_color,
+                spec.bottom_color,
+                size,
+            );
+            assert_eq!(tray.displayed.as_deref(), Some(expected.as_slice()));
+            unsafe {
+                let mut icon = ICONINFO::default();
+                GetIconInfo(tray.icon.unwrap(), &mut icon).unwrap();
+                let mut bitmap = BITMAP::default();
+                assert_ne!(
+                    GetObjectW(
+                        icon.hbmColor.into(),
+                        std::mem::size_of::<BITMAP>() as i32,
+                        Some((&mut bitmap as *mut BITMAP).cast())
+                    ),
+                    0
+                );
+                assert_eq!(
+                    (bitmap.bmWidth, bitmap.bmHeight),
+                    (size as i32, size as i32)
+                );
+                let mut info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: size as i32,
+                        biHeight: -(size as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let dc = GetDC(None);
+                let mut actual = vec![0u8; expected.len()];
+                assert_eq!(
+                    GetDIBits(
+                        dc,
+                        icon.hbmColor,
+                        0,
+                        size as u32,
+                        Some(actual.as_mut_ptr().cast()),
+                        &mut info,
+                        DIB_RGB_COLORS
+                    ),
+                    size as i32
+                );
+                ReleaseDC(None, dc);
+                let _ = DeleteObject(icon.hbmColor.into());
+                let _ = DeleteObject(icon.hbmMask.into());
+                assert_eq!(actual, expected);
+            }
+            let previous = tray.icon;
+            assert!(!tray
+                .update_spec(&spec, size as f32 / 16.0, false, false, false, true)
+                .unwrap());
+            assert_eq!(tray.icon, previous);
+        }
+        assert!(tray
+            .update_spec(&spec, 1.0, false, true, false, false)
+            .unwrap());
+        assert!(!tray
+            .update_spec(&spec, 1.0, false, true, false, true)
+            .unwrap());
+        assert!(tray.fade.is_none());
+        let mut expected = pixel_icon::render(
+            &spec.top,
+            &spec.bottom,
+            spec.top_color,
+            spec.bottom_color,
+            16,
+        );
+        pixel_icon::apply_opacity(&mut expected, MANUAL_DIM_OPACITY);
+        assert_eq!(tray.displayed, Some(expected));
     }
 }

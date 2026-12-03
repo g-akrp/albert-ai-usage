@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod draw;
+#[cfg(test)]
+mod panel_tests;
 mod platform;
 mod settings;
 
@@ -8,7 +10,7 @@ use ai_usage_core::{
     card_order,
     config::ProviderConfig,
     mcp,
-    motion::{Motion, SLIDE_DIP},
+    motion::{Motion, PanelResize, SLIDE_DIP},
     panel_layout::{
         self, Action, Layout, Rect, Status, HIDDEN_SECTION, INTERVAL_SECTION, PROVIDERS_SECTION,
     },
@@ -71,12 +73,17 @@ struct App {
     rx: Receiver<Completion>,
     created: Instant,
     layout: Layout,
+    layout_status: Status,
+    resize: PanelResize,
+    geometry: Option<(Rect, Rect, f32)>,
+    native_bounds: Option<(i32, i32, i32, i32)>,
     visible: bool,
     scale: f32,
     scroll: f32,
     hover: Option<String>,
     hover_hit: Option<usize>,
     focus: Option<usize>,
+    focus_pointer: Option<(i32, i32)>,
     expanded_sections: HashSet<String>,
     updated: String,
     demo: bool,
@@ -94,8 +101,7 @@ struct App {
     offset: i32,
 }
 impl App {
-    fn new(demo: bool) -> windows::core::Result<Self> {
-        let folder = settings::folder(demo);
+    fn new(demo: bool, folder: PathBuf) -> windows::core::Result<Self> {
         let providers_folder = folder.join("providers");
         let (configs, errors) = store::load(if demo { None } else { Some(&providers_folder) });
         let mut settings = settings::load(&folder);
@@ -125,12 +131,17 @@ impl App {
             rx,
             created: Instant::now(),
             layout: Layout::default(),
+            layout_status: Status::default(),
+            resize: PanelResize::default(),
+            geometry: None,
+            native_bounds: None,
             visible: false,
             scale: 1.0,
             scroll: 0.0,
             hover: None,
             hover_hit: None,
             focus: None,
+            focus_pointer: None,
             expanded_sections: HashSet::new(),
             updated: platform::format_time(relative_time::now()),
             demo,
@@ -229,6 +240,10 @@ impl App {
     }
     fn rebuild(&mut self, max_width: f32) {
         self.hover_hit = None;
+        let focused = self
+            .focus
+            .and_then(|i| self.layout.hits.get(i))
+            .map(|h| h.action.clone());
         let runs = self.active_runs();
         let cards = runs
             .iter()
@@ -236,11 +251,12 @@ impl App {
             .map(Card::from_run)
             .collect::<Vec<_>>();
         let now_local = platform::local_date(relative_time::now());
+        self.layout_status = self.status();
         self.layout = panel_layout::layout(
             &cards,
             &self.settings,
             &self.errors,
-            &self.status(),
+            &self.layout_status,
             &self.updated,
             env!("CARGO_PKG_VERSION"),
             !self.demo && platform::login_enabled(),
@@ -269,7 +285,7 @@ impl App {
                 )
             },
         );
-        self.scroll = self.scroll.min(self.max_scroll());
+        self.focus = focused.and_then(|a| self.layout.hits.iter().position(|h| h.action == a));
     }
     fn now_ms(&self) -> f64 {
         self.created.elapsed().as_secs_f64() * 1000.0
@@ -340,27 +356,46 @@ impl App {
     fn animate(&mut self) {
         let now = self.now_ms();
         if self.visible {
+            self.resize.frame(now);
+            let bounds = self.resize.displayed().unwrap_or_default();
+            self.place = (bounds.x.round() as i32, bounds.y.round() as i32);
             let (x, y) = self.place;
             let offset =
                 (self.slide * (1.0 - self.motion.open_progress(now) as f32)).round() as i32;
-            if offset != self.offset {
-                self.offset = offset;
+            let work = self.geometry.map(|(_, work, _)| work).unwrap_or(bounds);
+            let y = (y + offset).clamp(work.y as i32, (work.y + work.h - bounds.h).round() as i32);
+            let native = (x, y, bounds.w.round() as i32, bounds.h.round() as i32);
+            self.offset = offset;
+            if self.native_bounds != Some(native) {
                 unsafe {
-                    let _ = SetWindowPos(
+                    if SetWindowPos(
                         self.hwnd,
                         None,
                         x,
-                        y + offset,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                        y,
+                        native.2,
+                        native.3,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .is_ok()
+                    {
+                        // WM_SIZE is synchronous while App is borrowed, so resize the target here.
+                        if self
+                            .native_bounds
+                            .is_none_or(|old| (old.2, old.3) != (native.2, native.3))
+                        {
+                            self.painter.resize(native.2 as u32, native.3 as u32);
+                        }
+                        self.native_bounds = Some(native);
+                    }
                 }
             }
+            self.ensure_focus_visible(now);
             self.repaint();
         }
         let spinning = self.schedule.any_running() && !platform::reduced_motion();
-        let needed = self.visible && (self.motion.active(now) || spinning);
+        let needed =
+            self.visible && (self.resize.active(now) || self.motion.active(now) || spinning);
         unsafe {
             if needed && !self.animating {
                 self.animating = SetTimer(Some(self.hwnd), ANIMATION_TIMER, 16, None) != 0;
@@ -397,8 +432,9 @@ impl App {
     }
     fn show(&mut self) {
         let opening = !self.visible;
+        let reduced = platform::reduced_motion();
+        self.motion.set_reduced(reduced);
         if opening {
-            self.motion.set_reduced(platform::reduced_motion());
             self.motion.open(self.now_ms());
         }
         unsafe {
@@ -407,44 +443,48 @@ impl App {
                 .as_ref()
                 .map(platform::Tray::anchor)
                 .unwrap_or_default();
-            let work = self.work_area(anchor);
+            let area = self.work_area(anchor);
+            let work = Rect {
+                x: area.left as f32,
+                y: area.top as f32,
+                w: (area.right - area.left) as f32,
+                h: (area.bottom - area.top) as f32,
+            };
             for _ in 0..2 {
-                self.rebuild((work.right - work.left) as f32 / self.scale - 16.0);
+                self.rebuild(work.w / self.scale - 16.0);
                 let pos = panel_layout::position(
                     anchor,
-                    Rect {
-                        x: work.left as f32,
-                        y: work.top as f32,
-                        w: (work.right - work.left) as f32,
-                        h: (work.bottom - work.top) as f32,
-                    },
-                    self.layout.width * self.scale,
-                    self.layout.height * self.scale,
+                    work,
+                    (self.layout.width * self.scale).ceil(),
+                    (self.layout.height * self.scale).ceil(),
                 );
                 // Slide in from the taskbar side: upward when the flyout sits above the icon.
                 self.slide = SLIDE_DIP * self.scale * if pos.y < anchor.y { 1.0 } else { -1.0 };
-                self.place = (pos.x as i32, pos.y as i32);
-                self.offset = (self.slide * (1.0 - self.motion.open_progress(self.now_ms()) as f32))
-                    .round() as i32;
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    pos.x as i32,
-                    pos.y as i32 + self.offset,
-                    pos.w.ceil() as i32,
-                    pos.h.ceil() as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                let environment = (anchor, work, self.scale);
+                let changed = self.geometry != Some(environment);
+                if changed && !opening {
+                    self.slide = 0.0;
+                }
+                self.geometry = Some(environment);
+                self.resize
+                    .retarget(pos, self.now_ms(), opening || reduced || changed);
+                self.scroll = self
+                    .scroll
+                    .min((self.layout.height - pos.h / self.scale).max(0.0));
+                self.visible = true;
+                self.animate();
                 let scale = GetDpiForWindow(self.hwnd) as f32 / 96.0;
                 if scale > 0.0 && (scale - self.scale).abs() > 0.01 {
                     self.scale = scale;
                     self.painter.target = None;
+                    self.icon(false, false);
                 } else {
                     break;
                 }
             }
             self.visible = true;
             if opening {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = SetFocus(Some(self.hwnd));
             }
@@ -511,7 +551,73 @@ impl App {
         )
     }
     fn max_scroll(&self) -> f32 {
-        (self.layout.height - self.client_size().1 as f32 / self.scale).max(0.0)
+        (self.layout.height - self.resize.target().h / self.scale).max(0.0)
+    }
+    fn ensure_focus_visible(&mut self, now: f64) {
+        let Some(hit) = self.focus.and_then(|i| self.layout.hits.get(i)) else {
+            return;
+        };
+        let y = hit.rect.y
+            + hit
+                .group
+                .as_deref()
+                .map_or(0.0, |id| self.card_offset(id, now));
+        let bottom = y + hit.rect.h;
+        let height = (self.client_size().1 as f32).min(self.resize.target().h) / self.scale;
+        // Include the moving card so the focus outline stays visible throughout shrink/reflow.
+        let max_scroll = (self.layout.height.max(bottom + 8.0) - height).max(0.0);
+        self.scroll = self.scroll.min(max_scroll);
+        if y < self.scroll + 8.0 {
+            self.scroll = (y - 8.0).max(0.0);
+        }
+        if bottom > self.scroll + height - 8.0 {
+            self.scroll = (bottom - height + 8.0).clamp(0.0, max_scroll);
+        }
+    }
+    fn refresh_countdown(&mut self) {
+        let timed = self.runs.iter().any(|r| {
+            r.result.as_ref().is_some_and(|result| {
+                result.as_ref().is_ok_and(|report| {
+                    report
+                        .meters
+                        .iter()
+                        .any(|m| m.windows.iter().any(|w| w.resets_at.is_some()))
+                })
+            })
+        });
+        if self.visible && (timed || self.status() != self.layout_status) {
+            self.show();
+        }
+    }
+    fn card_offset(&self, id: &str, now: f64) -> f32 {
+        self.layout
+            .cards
+            .iter()
+            .find(|(key, _)| key == id)
+            .map_or(0.0, |(_, r)| self.motion.card_offset(id, now, r.y))
+    }
+    fn hit_at(&self, x: f32, y: f32, hover: Option<&str>, now: f64) -> Option<usize> {
+        let (w, h) = self.client_size();
+        if x < 0.0
+            || x >= w as f32 / self.scale
+            || y < self.scroll
+            || y >= self.scroll + h as f32 / self.scale
+        {
+            return None;
+        }
+        self.layout
+            .hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, hit)| {
+                let offset = hit
+                    .group
+                    .as_deref()
+                    .map_or(0.0, |id| self.card_offset(id, now));
+                hit.rect.contains(x, y - offset) && hit.visibility.shown(hover)
+            })
+            .map(|(i, _)| i)
     }
     fn current_hover(&self) -> Option<&str> {
         self.focus
@@ -643,6 +749,7 @@ impl App {
         }
         self.show();
         self.focus = focused.and_then(|a| self.layout.hits.iter().position(|h| h.action == a));
+        self.ensure_focus_visible(self.now_ms());
         self.repaint();
     }
     fn action(&mut self, action: Action) {
@@ -865,6 +972,10 @@ impl App {
         }
     }
     fn keyboard(&mut self, key: u32) {
+        let mut pointer = POINT::default();
+        if unsafe { GetCursorPos(&mut pointer) }.is_ok() {
+            self.focus_pointer = Some((pointer.x, pointer.y));
+        }
         if key == 27 {
             self.hide();
             return;
@@ -886,14 +997,7 @@ impl App {
                     }
                 }
             });
-            let h = &self.layout.hits[self.focus.unwrap()];
-            let height = self.client_size().1 as f32 / self.scale;
-            if h.rect.y < self.scroll {
-                self.scroll = h.rect.y.max(0.0);
-            }
-            if h.rect.y + h.rect.h > self.scroll + height {
-                self.scroll = (h.rect.y + h.rect.h - height + 8.0).min(self.max_scroll());
-            }
+            self.ensure_focus_visible(self.now_ms());
             self.repaint();
         }
         if key == 13 || key == 32 {
@@ -980,9 +1084,7 @@ unsafe extern "system" fn window_proc(
             if wparam.0 == ANIMATION_TIMER {
                 app.animate();
             } else if wparam.0 == COUNTDOWN_TIMER {
-                if app.visible {
-                    app.show();
-                }
+                app.refresh_countdown();
             } else if wparam.0 == TRAY_CYCLE_TIMER {
                 app.cycle_step = app.cycle_step.wrapping_add(1);
                 app.icon(false, true);
@@ -995,9 +1097,7 @@ unsafe extern "system" fn window_proc(
                 app.set_tray_fade(fading);
             } else {
                 app.tick();
-                if app.visible {
-                    app.show();
-                }
+                app.refresh_countdown();
             }
             LRESULT(0)
         }
@@ -1064,22 +1164,24 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let mut pointer = POINT::default();
+            // Native resizing can synthesize mouse moves under a stationary pointer.
+            if app.focus.is_some()
+                && GetCursorPos(&mut pointer).is_ok()
+                && app.focus_pointer == Some((pointer.x, pointer.y))
+            {
+                return LRESULT(0);
+            }
             let x = ((lparam.0 as u32 & 0xffff) as i16) as f32 / app.scale;
             let y = ((lparam.0 as u32 >> 16) as i16) as f32 / app.scale + app.scroll;
+            let now = app.now_ms();
             let hover = app
                 .layout
                 .cards
                 .iter()
-                .find(|(_, r)| r.contains(x, y))
+                .find(|(id, r)| r.contains(x, y - app.card_offset(id, now)))
                 .map(|(id, _)| id.clone());
-            let hover_hit = app
-                .layout
-                .hits
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, h)| h.rect.contains(x, y) && h.visibility.shown(hover.as_deref()))
-                .map(|(i, _)| i);
+            let hover_hit = app.hit_at(x, y, hover.as_deref(), now);
             if app.hover != hover || app.hover_hit != hover_hit || app.focus.is_some() {
                 app.hover = hover;
                 app.hover_hit = hover_hit;
@@ -1105,11 +1207,8 @@ unsafe extern "system" fn window_proc(
             let x = ((lparam.0 as u32 & 0xffff) as i16) as f32 / app.scale;
             let y = ((lparam.0 as u32 >> 16) as i16) as f32 / app.scale + app.scroll;
             let action = app
-                .layout
-                .hits
-                .iter()
-                .rev()
-                .find(|h| h.rect.contains(x, y) && h.visibility.shown(app.current_hover()))
+                .hit_at(x, y, app.current_hover(), app.now_ms())
+                .and_then(|i| app.layout.hits.get(i))
                 .map(|h| h.action.clone());
             if let Some(action) = action {
                 app.action(action);
@@ -1136,16 +1235,21 @@ unsafe extern "system" fn window_proc(
         WM_DPICHANGED => {
             app.scale = (wparam.0 & 0xffff) as f32 / 96.0;
             app.painter.target = None;
+            app.geometry = None;
+            app.native_bounds = None;
             app.icon(false, false);
             if app.visible {
                 app.show();
             }
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DISPLAYCHANGE => {
             app.painter.target = None;
+            app.geometry = None;
             app.icon(false, false);
-            app.repaint();
+            if app.visible {
+                app.show();
+            }
             LRESULT(0)
         }
         WM_QUERYENDSESSION => LRESULT(1),
@@ -1272,7 +1376,7 @@ fn gui(demo: bool) -> windows::core::Result<()> {
         if RegisterClassW(&wc) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        let app = Box::new(RefCell::new(App::new(demo)?));
+        let app = Box::new(RefCell::new(App::new(demo, settings::folder(demo))?));
         let extended = if demo {
             WS_EX_APPWINDOW | WS_EX_TOPMOST
         } else {

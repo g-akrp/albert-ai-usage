@@ -135,3 +135,32 @@ fn percent_text_counts_between_percentages_and_passes_non_percent_through() {
     assert_eq!(m.percent_text("claude#0#0", RING_MS, "40%"), "40%");
     assert_eq!(m.percent_text("claude#0#0", 0.0, "--"), "--");
 }
+
+#[test]
+fn repeated_targets_do_not_extend_other_motion_during_resize() {
+    let mut m = Motion::new(false);
+    m.cards(&[("a".into(), 0.0)], 0.0);
+    m.chevrons(&[("a".into(), false)], 0.0);
+    m.cards(&[("a".into(), 100.0)], 10.0);
+    m.chevrons(&[("a".into(), true)], 10.0);
+    m.rings(&[("a".into(), Some(50.0))], 10.0);
+    m.cards(&[("a".into(), 100.0)], 100.0);
+    m.chevrons(&[("a".into(), true)], 100.0);
+    m.rings(&[("a".into(), Some(50.0))], 100.0);
+    assert_eq!(m.card_offset("a", 230.0, 100.0), 0.0);
+    assert_eq!(m.chevron_turn("a", 230.0, true), 0.0);
+    assert!(!m.active(10.0 + RING_MS));
+}
+
+#[test]
+fn disabling_animation_mid_flight_snaps_and_stops_other_motion() {
+    let mut m = Motion::new(false);
+    m.open(0.0);
+    m.rings(&[("a".into(), Some(50.0))], 0.0);
+    m.flash_updated(0.0);
+    m.set_reduced(true);
+    assert_eq!(m.open_progress(50.0), 1.0);
+    assert_eq!(m.ring_value("a", 50.0, Some(50.0)), Some(50.0));
+    assert_eq!(m.updated_glow(50.0), 0.0);
+    assert!(!m.active(50.0));
+}
